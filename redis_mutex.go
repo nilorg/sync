@@ -2,6 +2,8 @@ package sync
 
 import (
 	"context"
+	"errors"
+	"sync"
 	"time"
 
 	"github.com/go-redis/redis/v8"
@@ -27,79 +29,121 @@ func (r *RedisSync) NewMutex(key string, opts ...Option) WaitableMutexer {
 	for _, o := range opts {
 		o(&optx)
 	}
+	if optx.WaitRetry <= 0 || optx.WaitRetry >= optx.LockTimeout {
+		optx.WaitRetry = optx.LockTimeout / 3
+	}
 	rm := &redisMutex{
-		sessionID: sessionID(),
-		opts:      &optx,
-		redis:     r.Redis,
-		key:       key,
+		opts:  &optx,
+		redis: r.Redis,
+		key:   key,
 	}
 	return rm
 }
 
 // redisMutex redis互斥锁
 type redisMutex struct {
-	sessionID  string
-	opts       *Options
-	redis      *redis.Client
-	key        string
-	lockCtx    context.Context
-	lockCancel context.CancelFunc
+	opts  *Options
+	redis *redis.Client
+	key   string
+
+	mu     sync.Mutex
+	owner  string
+	cancel context.CancelFunc
+	done   chan struct{}
 }
 
-// Lock 加锁
-func (rm *redisMutex) Lock() (err error) {
-	var flag bool
-	lockName := rm.lockName()
-	flag, err = rm.redis.SetNX(context.Background(), lockName, rm.sessionID, rm.opts.LockTimeout).Result()
+// Lock 尝试加锁一次。
+func (rm *redisMutex) Lock() error {
+	return rm.lock(context.Background())
+}
+
+// lock 每次加锁使用独立标识。等待上下文只控制获取锁，不控制持锁时间。
+func (rm *redisMutex) lock(ctx context.Context) error {
+	rm.mu.Lock()
+	defer rm.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if rm.cancel != nil {
+		return ErrLockFailed
+	}
+	if rm.opts.LockTimeout < time.Millisecond {
+		return errors.New("sync: LockTimeout must be at least 1ms")
+	}
+	owner := sessionID()
+	ok, err := rm.redis.SetNX(ctx, rm.lockName(), owner, rm.opts.LockTimeout).Result()
 	if err != nil {
-		return
+		return err
 	}
-	if !flag {
-		err = ErrLockFailed
-		return
+	if !ok {
+		return ErrLockFailed
 	}
-	rm.lockCtx, rm.lockCancel = context.WithCancel(context.Background())
-	go func() {
-		t := time.NewTimer(rm.opts.WaitRetry)
-		defer t.Stop()
-		for {
-			select {
-			case <-t.C:
-				_ = rm.redis.Expire(context.Background(), lockName, rm.opts.WaitRetry)
-				t.Reset(rm.opts.WaitRetry)
-				// TODO: 如果延迟失败
-				// fmt.Println("触发延迟key条件")
-			case <-rm.lockCtx.Done():
-				// fmt.Println("解锁触发上下文结束事件，结束整个for循环")
-				return
-			}
-		}
-	}()
-	return
+
+	renewCtx, cancel := context.WithCancel(context.Background())
+	rm.owner, rm.cancel, rm.done = owner, cancel, make(chan struct{})
+	go rm.renew(renewCtx, owner, rm.done)
+	return nil
 }
 
 const (
+	luaRenew   = `if redis.call("get", KEYS[1]) == ARGV[1] then return redis.call("pexpire", KEYS[1], ARGV[2]) else return 0 end`
 	luaRelease = `if redis.call("get", KEYS[1]) == ARGV[1] then return redis.call("del", KEYS[1]) else return 0 end`
 )
 
-// Unlock 解锁
-func (rm *redisMutex) Unlock() (err error) {
-	var flag bool
-	lockName := rm.lockName()
-	flag, err = rm.redis.Eval(context.Background(), luaRelease, []string{lockName}, rm.sessionID).Bool()
-	if err != nil {
-		return
+// renew 按 WaitRetry 调度，每次原子校验持有者并恢复完整租期。
+func (rm *redisMutex) renew(ctx context.Context, owner string, done chan struct{}) {
+	defer close(done)
+	ticker := time.NewTicker(rm.opts.WaitRetry)
+	defer ticker.Stop()
+	keys := []string{rm.lockName()}
+	ttl := rm.opts.LockTimeout
+	deadline := time.Now().Add(ttl)
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			start := time.Now()
+			if !start.Before(deadline) {
+				return
+			}
+			attempt, cancel := context.WithDeadline(ctx, deadline)
+			ok, err := rm.redis.Eval(attempt, luaRenew, keys, owner, ttl.Milliseconds()).Bool()
+			cancel()
+			if err != nil {
+				// 短暂故障可在原租期内重试；不会重新创建已经过期的锁。
+				continue
+			}
+			if !ok {
+				return
+			}
+			deadline = start.Add(ttl)
+		}
 	}
-	if !flag {
-		err = ErrUnlockFailed
-		return
-	}
-	if rm.lockCancel != nil {
-		rm.lockCancel()
-	}
-	return
 }
 
+// Unlock 先停止并等待本次续期退出，即使 Redis 释放失败也不留下后台任务。
+func (rm *redisMutex) Unlock() error {
+	rm.mu.Lock()
+	defer rm.mu.Unlock()
+	if rm.cancel == nil {
+		return ErrUnlockFailed
+	}
+	rm.cancel()
+	<-rm.done
+	owner := rm.owner
+	rm.owner, rm.cancel, rm.done = "", nil, nil
+	ok, err := rm.redis.Eval(context.Background(), luaRelease, []string{rm.lockName()}, owner).Bool()
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return ErrUnlockFailed
+	}
+	return nil
+}
+
+// lockName 返回包含前缀的 Redis 键。
 func (rm *redisMutex) lockName() string {
 	return rm.opts.KeyPrefix + rm.key
 }
@@ -108,7 +152,7 @@ func (rm *redisMutex) lockName() string {
 func (rm *redisMutex) LockWait(ctx context.Context) (err error) {
 	for {
 		// 尝试加锁
-		err = rm.Lock()
+		err = rm.lock(ctx)
 		if err == nil {
 			// 加锁成功
 			return nil

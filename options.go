@@ -34,21 +34,21 @@ func KeyPrefix(keyPrefix string) Option {
 	}
 }
 
-// LockTimeout ...
+// LockTimeout 设置首次加锁和每次续期的有效期，至少 1 毫秒，默认 20 秒。
 func LockTimeout(lockTimeout time.Duration) Option {
 	return func(o *Options) {
 		o.LockTimeout = lockTimeout
 	}
 }
 
-// WaitRetry ...
+// WaitRetry 设置续期间隔，默认 6 秒。非正值或不小于租期时改用租期的三分之一。
 func WaitRetry(waitRetry time.Duration) Option {
 	return func(o *Options) {
 		o.WaitRetry = waitRetry
 	}
 }
 
-// RetryInterval ...
+// RetryInterval 设置 LockWait 竞争失败后的重试间隔，默认 100 毫秒。
 func RetryInterval(retryInterval time.Duration) Option {
 	return func(o *Options) {
 		o.RetryInterval = retryInterval

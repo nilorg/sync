@@ -18,6 +18,7 @@ go get github.com/nilorg/sync
 ```go
 import (
     "context"
+    "time"
     "github.com/go-redis/redis/v8"
     "github.com/nilorg/sync"
 )
@@ -30,20 +31,34 @@ func main() {
     m := rs.NewMutex("my_key")
     // 普通加锁
     if err := m.Lock(); err != nil {
-        // 处理加锁失败
+        return
     }
     // 解锁
-    _ = m.Unlock()
+    if err := m.Unlock(); err != nil {
+        return // 记录异常并核对业务结果
+    }
 
     // 阻塞等待加锁
     ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
     defer cancel()
     if err := m.LockWait(ctx); err != nil {
-        // 处理超时或取消
+        return
     }
-    _ = m.Unlock()
+    if err := m.Unlock(); err != nil {
+        return // 记录异常并核对业务结果
+    }
 }
 ```
+
+## 租期与续期
+
+- `LockTimeout` 是首次加锁和每次续期的有效期，默认 20 秒，最小 1 毫秒。
+- `WaitRetry` 是自动续期间隔，默认 6 秒。若非正或不小于租期，使用租期的三分之一。请给网络延迟和调度抖动留出余量。
+- `RetryInterval` 是 `LockWait` 竞争失败后的重试间隔，默认 100 毫秒。传入的上下文仅控制获取锁，成功后取消上下文不会主动释放锁。
+
+每次成功加锁后应调用一次 `Unlock`，即使业务执行失败也要释放。续期和释放通过 Lua 原子校验持有者，需要 Redis 允许 `EVAL`、`GET`、`PEXPIRE` 和 `DEL`。解锁失败也会停止续期。
+
+网络中断或进程长时间暂停可能导致租期届满。锁丢失不会自动中止正在执行的业务；`Unlock` 返回 `ErrUnlockFailed` 表示当前已不持有该锁。对不能重复执行的写入，请在目标系统额外校验版本或使用幂等机制。
 
 ## 接口说明
 
@@ -64,8 +79,11 @@ type WaitableMutexer interface {
 ```
 
 ## 测试
+
+Redis 集成测试和基准测试使用独立的 Unix 套接字，关闭 TCP 和持久化。需要本机安装 `redis-server`，缺少时会跳过这些测试。
+
 ```shell
-go test -v
+go test -race -v ./...
 ```
 
 ## License
