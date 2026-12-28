@@ -24,3 +24,11 @@ type WaitableMutexer interface {
 	// LockWait 等待加锁成功，会一直重试直到加锁成功或者上下文被取消
 	LockWait(ctx context.Context) (err error)
 }
+
+// LeaseMutexer 可选的租期结束通知。成功加锁后获取本次持锁的通道。
+// 主动解锁、检测到丢锁或无法确认续期且租期届满时关闭通道。
+// 未持锁时返回已关闭的通道。重新加锁会使用新的通道。
+type LeaseMutexer interface {
+	WaitableMutexer
+	Done() <-chan struct{}
+}

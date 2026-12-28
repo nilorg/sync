@@ -23,7 +23,7 @@ func NewRedisSync(redis *redis.Client, opts ...Option) *RedisSync {
 	}
 }
 
-// NewMutex 创建互斥锁
+// NewMutex 创建互斥锁，返回值同时实现 LeaseMutexer。
 func (r *RedisSync) NewMutex(key string, opts ...Option) WaitableMutexer {
 	optx := *r.Opts
 	for _, o := range opts {
@@ -52,6 +52,24 @@ type redisMutex struct {
 	done   chan struct{}
 }
 
+var _ LeaseMutexer = (*redisMutex)(nil)
+
+var closedLease = func() <-chan struct{} {
+	done := make(chan struct{})
+	close(done)
+	return done
+}()
+
+// Done 返回本次租期的通知通道，调用方应在加锁成功后保存它。
+func (rm *redisMutex) Done() <-chan struct{} {
+	rm.mu.Lock()
+	defer rm.mu.Unlock()
+	if rm.done == nil {
+		return closedLease
+	}
+	return rm.done
+}
+
 // Lock 尝试加锁一次。
 func (rm *redisMutex) Lock() error {
 	return rm.lock(context.Background())
@@ -71,17 +89,19 @@ func (rm *redisMutex) lock(ctx context.Context) error {
 		return errors.New("sync: LockTimeout must be at least 1ms")
 	}
 	owner := sessionID()
+	// 从发出请求时起保守计算有效期，避免把响应延迟算进可用租期。
+	deadline := time.Now().Add(rm.opts.LockTimeout)
 	ok, err := rm.redis.SetNX(ctx, rm.lockName(), owner, rm.opts.LockTimeout).Result()
 	if err != nil {
 		return err
 	}
-	if !ok {
+	if !ok || !time.Now().Before(deadline) {
 		return ErrLockFailed
 	}
 
 	renewCtx, cancel := context.WithCancel(context.Background())
 	rm.owner, rm.cancel, rm.done = owner, cancel, make(chan struct{})
-	go rm.renew(renewCtx, owner, rm.done)
+	go rm.renew(renewCtx, owner, rm.done, deadline)
 	return nil
 }
 
@@ -91,16 +111,19 @@ const (
 )
 
 // renew 按 WaitRetry 调度，每次原子校验持有者并恢复完整租期。
-func (rm *redisMutex) renew(ctx context.Context, owner string, done chan struct{}) {
+func (rm *redisMutex) renew(ctx context.Context, owner string, done chan struct{}, deadline time.Time) {
 	defer close(done)
 	ticker := time.NewTicker(rm.opts.WaitRetry)
 	defer ticker.Stop()
 	keys := []string{rm.lockName()}
 	ttl := rm.opts.LockTimeout
-	deadline := time.Now().Add(ttl)
+	expiry := time.NewTimer(time.Until(deadline))
+	defer expiry.Stop()
 	for {
 		select {
 		case <-ctx.Done():
+			return
+		case <-expiry.C:
 			return
 		case <-ticker.C:
 			start := time.Now()
@@ -114,10 +137,12 @@ func (rm *redisMutex) renew(ctx context.Context, owner string, done chan struct{
 				// 短暂故障可在原租期内重试；不会重新创建已经过期的锁。
 				continue
 			}
-			if !ok {
+			// 超过上一轮的确认期限后，即使收到迟到的成功响应也不再继续持锁。
+			if !ok || !time.Now().Before(deadline) || !expiry.Stop() {
 				return
 			}
 			deadline = start.Add(ttl)
+			expiry.Reset(time.Until(deadline))
 		}
 	}
 }
